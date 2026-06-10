@@ -1,0 +1,530 @@
+//+------------------------------------------------------------------+
+//|                                               DailyLevelEA.mq5  |
+//|                          Daily SR Breakout & Reversal Strategy   |
+//|                                                                  |
+//|  Strategy:                                                       |
+//|    - At daily open, calculate prior day High / Low / Midpoint    |
+//|    - Breakout Mode : trade in break direction on candle close     |
+//|    - Reversal Mode : trade rejection (pin bar / engulfing)        |
+//|    - One trade per level per day, session filter, risk-based lots |
+//+------------------------------------------------------------------+
+#property copyright "DailyLevelEA"
+#property version   "1.00"
+#property strict
+
+#include <Trade\Trade.mqh>
+
+//+------------------------------------------------------------------+
+//|  INPUT PARAMETERS                                                |
+//+------------------------------------------------------------------+
+
+// --- Strategy Toggles ---
+input bool   Turn_On_Breakout    = true;       // Enable Breakout entries
+input bool   Turn_On_Reversal    = true;       // Enable Reversal entries
+
+// --- Timeframe & Levels ---
+input ENUM_TIMEFRAMES Target_Timeframe = PERIOD_M15; // Confirmation timeframe
+
+// --- Risk Management ---
+input double Risk_Percent        = 1.0;        // Risk % of account balance per trade
+input int    StopLoss_Pips       = 20;         // Stop Loss in pips
+input int    TakeProfit_Pips     = 40;         // Take Profit in pips
+input int    TrailingStop_Pips   = 15;         // Trailing Stop in pips (0 = disabled)
+
+// --- Filters ---
+input int    Max_Spread_Pips     = 3;          // Max allowed spread in pips
+input int    StartHour           = 7;          // Session start hour (server time)
+input int    EndHour             = 20;         // Session end hour (server time)
+
+// --- Nightly Close ---
+input bool   Close_All_At_Night  = true;       // Close all positions before swap
+input int    Night_Close_Hour    = 21;         // Hour to trigger nightly close
+
+// --- EA Identity ---
+input ulong  MagicNumber         = 20240101;   // Unique EA magic number
+
+//+------------------------------------------------------------------+
+//|  GLOBAL VARIABLES                                                |
+//+------------------------------------------------------------------+
+
+CTrade  Trade;
+
+// Daily level values
+double g_DayHigh    = 0.0;
+double g_DayLow     = 0.0;
+double g_DayMid     = 0.0;
+
+// Track which levels were already traded today (one trade per level per day)
+bool   g_HighTraded = false;
+bool   g_LowTraded  = false;
+bool   g_MidTraded  = false;
+
+// Track the last day levels were calculated
+datetime g_LastDayTime = 0;
+
+// Track nightly close for current day
+datetime g_LastNightClose = 0;
+
+// Point multiplier for pip calculations
+double g_PipSize = 0.0;
+
+//+------------------------------------------------------------------+
+//|  OnInit                                                          |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   // Validate inputs
+   if(!Turn_On_Breakout && !Turn_On_Reversal)
+     {
+      Print("ERROR: Both Breakout and Reversal modes are disabled. Enable at least one.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(StopLoss_Pips <= 0)
+     {
+      Print("ERROR: StopLoss_Pips must be greater than 0.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(StartHour < 0 || StartHour > 23 || EndHour < 0 || EndHour > 23)
+     {
+      Print("ERROR: StartHour and EndHour must be between 0 and 23.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
+   // Determine pip size (handles 4/5 digit and 2/3 digit brokers)
+   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   if(digits == 5 || digits == 3)
+      g_PipSize = _Point * 10.0;
+   else
+      g_PipSize = _Point;
+
+   Trade.SetExpertMagicNumber(MagicNumber);
+   Trade.SetDeviationInPoints(10);
+   Trade.SetTypeFilling(ORDER_FILLING_FOK);
+
+   Print("DailyLevelEA initialised. Symbol=", _Symbol,
+         " TF=", EnumToString(Target_Timeframe),
+         " PipSize=", DoubleToString(g_PipSize, _Digits));
+   return INIT_SUCCEEDED;
+  }
+
+//+------------------------------------------------------------------+
+//|  OnDeinit                                                        |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+  {
+   Print("DailyLevelEA deinitialized. Reason=", reason);
+  }
+
+//+------------------------------------------------------------------+
+//|  OnTick  – main loop                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+  {
+   // 1. Refresh daily levels once per calendar day
+   RefreshDailyLevels();
+
+   // 2. Trailing stop management on open positions
+   if(TrailingStop_Pips > 0)
+      ManageTrailingStop();
+
+   // 3. Nightly close check
+   if(Close_All_At_Night)
+      CheckNightlyClose();
+
+   // 4. Guard: levels must be valid
+   if(g_DayHigh == 0.0 || g_DayLow == 0.0)
+      return;
+
+   // 5. Session filter
+   if(!IsWithinSession())
+      return;
+
+   // 6. Spread filter
+   if(!IsSpreadAcceptable())
+      return;
+
+   // 7. Wait for a fully closed candle on Target_Timeframe
+   // (We check on each new bar)
+   if(!IsNewBar())
+      return;
+
+   // 8. Retrieve last two closed candles on Target_Timeframe
+   double o1 = iOpen(_Symbol,  Target_Timeframe, 1);
+   double h1 = iHigh(_Symbol,  Target_Timeframe, 1);
+   double l1 = iLow(_Symbol,   Target_Timeframe, 1);
+   double c1 = iClose(_Symbol, Target_Timeframe, 1);
+   double o2 = iOpen(_Symbol,  Target_Timeframe, 2);
+   double h2 = iHigh(_Symbol,  Target_Timeframe, 2);
+   double l2 = iLow(_Symbol,   Target_Timeframe, 2);
+   double c2 = iClose(_Symbol, Target_Timeframe, 2);
+
+   if(o1 == 0 || c1 == 0)
+      return;
+
+   // 9. Evaluate all three levels
+   double levels[3];
+   bool   traded[3];
+   string names[3];
+   levels[0] = g_DayHigh; traded[0] = g_HighTraded; names[0] = "High";
+   levels[1] = g_DayLow;  traded[1] = g_LowTraded;  names[1] = "Low";
+   levels[2] = g_DayMid;  traded[2] = g_MidTraded;  names[2] = "Mid";
+
+   for(int i = 0; i < 3; i++)
+     {
+      if(traded[i])
+         continue; // already traded this level today
+
+      double lvl = levels[i];
+
+      // --- BREAKOUT MODE ---
+      if(Turn_On_Breakout)
+        {
+         // Bullish breakout: previous candle closed ABOVE level
+         if(c1 > lvl && o1 < lvl)  // candle body crossed the level and closed above
+           {
+            if(OpenTrade(ORDER_TYPE_BUY, lvl, names[i] + " Breakout Buy"))
+               SetLevelTraded(i);
+            continue;
+           }
+
+         // Bearish breakout: previous candle closed BELOW level
+         if(c1 < lvl && o1 > lvl)  // candle body crossed the level and closed below
+           {
+            if(OpenTrade(ORDER_TYPE_SELL, lvl, names[i] + " Breakout Sell"))
+               SetLevelTraded(i);
+            continue;
+           }
+        }
+
+      // --- REVERSAL MODE ---
+      if(Turn_On_Reversal)
+        {
+         // Bullish Reversal at Low or Mid: price tested below, rejected back up
+         // Check for Bullish Pin Bar or Bullish Engulfing at the level
+         if(lvl >= g_DayLow && lvl <= g_DayMid + (g_DayMid - g_DayLow) * 0.1)
+           {
+            if(IsBullishPinBar(o1, h1, l1, c1, lvl) ||
+               IsBullishEngulfing(o2, c2, o1, c1))
+              {
+               if(OpenTrade(ORDER_TYPE_BUY, lvl, names[i] + " Reversal Buy"))
+                  SetLevelTraded(i);
+               continue;
+              }
+           }
+
+         // Bearish Reversal at High or Mid: price tested above, rejected back down
+         if(lvl >= g_DayMid - (g_DayHigh - g_DayMid) * 0.1 && lvl <= g_DayHigh)
+           {
+            if(IsBearishPinBar(o1, h1, l1, c1, lvl) ||
+               IsBearishEngulfing(o2, c2, o1, c1))
+              {
+               if(OpenTrade(ORDER_TYPE_SELL, lvl, names[i] + " Reversal Sell"))
+                  SetLevelTraded(i);
+               continue;
+              }
+           }
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//|  RefreshDailyLevels                                              |
+//|  Calculates prior day H/L/Mid once per calendar day             |
+//+------------------------------------------------------------------+
+void RefreshDailyLevels()
+  {
+   // Get the open time of the current daily candle
+   datetime todayOpen = iTime(_Symbol, PERIOD_D1, 0);
+   if(todayOpen == g_LastDayTime)
+      return; // already calculated today
+
+   // Prior daily candle = index 1 on D1
+   double prevHigh = iHigh(_Symbol,  PERIOD_D1, 1);
+   double prevLow  = iLow(_Symbol,   PERIOD_D1, 1);
+
+   if(prevHigh <= 0 || prevLow <= 0)
+      return; // data not ready yet
+
+   g_DayHigh    = prevHigh;
+   g_DayLow     = prevLow;
+   g_DayMid     = (prevHigh + prevLow) / 2.0;
+   g_LastDayTime = todayOpen;
+
+   // Reset per-level trade flags for the new day
+   g_HighTraded = false;
+   g_LowTraded  = false;
+   g_MidTraded  = false;
+
+   PrintFormat("Daily Levels Updated | High=%.5f | Mid=%.5f | Low=%.5f",
+               g_DayHigh, g_DayMid, g_DayLow);
+  }
+
+//+------------------------------------------------------------------+
+//|  SetLevelTraded  – mark index 0/1/2 as traded                   |
+//+------------------------------------------------------------------+
+void SetLevelTraded(int index)
+  {
+   if(index == 0) g_HighTraded = true;
+   else if(index == 1) g_LowTraded  = true;
+   else if(index == 2) g_MidTraded  = true;
+  }
+
+//+------------------------------------------------------------------+
+//|  IsWithinSession                                                 |
+//+------------------------------------------------------------------+
+bool IsWithinSession()
+  {
+   int hour = TimeHour(TimeCurrent());
+   if(StartHour <= EndHour)
+      return (hour >= StartHour && hour < EndHour);
+   else // overnight session wraps midnight
+      return (hour >= StartHour || hour < EndHour);
+  }
+
+//+------------------------------------------------------------------+
+//|  IsSpreadAcceptable                                              |
+//+------------------------------------------------------------------+
+bool IsSpreadAcceptable()
+  {
+   double spreadPips = (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) * _Point / g_PipSize;
+   return (spreadPips <= (double)Max_Spread_Pips);
+  }
+
+//+------------------------------------------------------------------+
+//|  IsNewBar  – returns true on the first tick of each new bar     |
+//+------------------------------------------------------------------+
+bool IsNewBar()
+  {
+   static datetime s_LastBarTime = 0;
+   datetime barTime = iTime(_Symbol, Target_Timeframe, 0);
+   if(barTime != s_LastBarTime)
+     {
+      s_LastBarTime = barTime;
+      return true;
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//|  CalculateLotSize                                                |
+//|  Risk-based lot sizing from account balance, SL pips            |
+//+------------------------------------------------------------------+
+double CalculateLotSize(int slPips)
+  {
+   double balance      = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskAmount   = balance * Risk_Percent / 100.0;
+   double tickValue    = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize     = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+
+   if(tickValue == 0 || tickSize == 0 || slPips == 0)
+      return 0.0;
+
+   // Value per pip per 1 lot
+   double pipValue = (g_PipSize / tickSize) * tickValue;
+   double lots     = riskAmount / ((double)slPips * pipValue);
+
+   // Normalise to broker constraints
+   double lotStep  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double minLot   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+
+   lots = MathFloor(lots / lotStep) * lotStep;
+   lots = MathMax(lots, minLot);
+   lots = MathMin(lots, maxLot);
+   return NormalizeDouble(lots, 2);
+  }
+
+//+------------------------------------------------------------------+
+//|  OpenTrade                                                       |
+//+------------------------------------------------------------------+
+bool OpenTrade(ENUM_ORDER_TYPE orderType, double levelPrice, string comment)
+  {
+   double lots = CalculateLotSize(StopLoss_Pips);
+   if(lots <= 0)
+     {
+      Print("OpenTrade: lot size calculation failed.");
+      return false;
+     }
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double sl  = 0.0, tp = 0.0, entry = 0.0;
+
+   double slDist = StopLoss_Pips   * g_PipSize;
+   double tpDist = TakeProfit_Pips * g_PipSize;
+
+   if(orderType == ORDER_TYPE_BUY)
+     {
+      entry = ask;
+      sl    = NormalizeDouble(entry - slDist, _Digits);
+      tp    = (TakeProfit_Pips > 0) ? NormalizeDouble(entry + tpDist, _Digits) : 0.0;
+     }
+   else // SELL
+     {
+      entry = bid;
+      sl    = NormalizeDouble(entry + slDist, _Digits);
+      tp    = (TakeProfit_Pips > 0) ? NormalizeDouble(entry - tpDist, _Digits) : 0.0;
+     }
+
+   // Check minimum stops distance
+   long stopLevel = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double minDist = stopLevel * _Point;
+   if(MathAbs(entry - sl) < minDist)
+     {
+      Print("OpenTrade: SL too close to entry (broker minimum stop level).");
+      return false;
+     }
+
+   bool result = false;
+   if(orderType == ORDER_TYPE_BUY)
+      result = Trade.Buy(lots, _Symbol, entry, sl, tp, comment);
+   else
+      result = Trade.Sell(lots, _Symbol, entry, sl, tp, comment);
+
+   if(result)
+      PrintFormat("Trade opened | %s | Lots=%.2f | Entry=%.5f | SL=%.5f | TP=%.5f | Comment=%s",
+                  EnumToString(orderType), lots, entry, sl, tp, comment);
+   else
+      PrintFormat("Trade failed | %s | Error=%d | %s",
+                  EnumToString(orderType), GetLastError(), comment);
+
+   return result;
+  }
+
+//+------------------------------------------------------------------+
+//|  ManageTrailingStop                                              |
+//+------------------------------------------------------------------+
+void ManageTrailingStop()
+  {
+   double trailDist = TrailingStop_Pips * g_PipSize;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber) continue;
+
+      double currentSL  = PositionGetDouble(POSITION_SL);
+      double openPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
+      ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      if(posType == POSITION_TYPE_BUY)
+        {
+         double bid      = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+         double newSL    = NormalizeDouble(bid - trailDist, _Digits);
+         if(newSL > currentSL + _Point)
+            Trade.PositionModify(ticket, newSL, PositionGetDouble(POSITION_TP));
+        }
+      else if(posType == POSITION_TYPE_SELL)
+        {
+         double ask      = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+         double newSL    = NormalizeDouble(ask + trailDist, _Digits);
+         if(newSL < currentSL - _Point || currentSL == 0.0)
+            Trade.PositionModify(ticket, newSL, PositionGetDouble(POSITION_TP));
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//|  CheckNightlyClose                                               |
+//+------------------------------------------------------------------+
+void CheckNightlyClose()
+  {
+   datetime now      = TimeCurrent();
+   datetime dayStart = now - (now % 86400); // midnight of current day
+   datetime target   = dayStart + Night_Close_Hour * 3600;
+
+   // Fire once per day when we pass Night_Close_Hour
+   if(now >= target && g_LastNightClose < target)
+     {
+      g_LastNightClose = target;
+      CloseAllPositions("Nightly close");
+     }
+  }
+
+//+------------------------------------------------------------------+
+//|  CloseAllPositions                                               |
+//+------------------------------------------------------------------+
+void CloseAllPositions(string reason)
+  {
+   Print("Closing all positions. Reason: ", reason);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber) continue;
+      Trade.PositionClose(ticket);
+     }
+  }
+
+//+------------------------------------------------------------------+
+//|  PATTERN DETECTION HELPERS                                       |
+//+------------------------------------------------------------------+
+
+//--- Bullish Pin Bar: small body near top, long lower wick, wick tests the level
+bool IsBullishPinBar(double o, double h, double l, double c, double level)
+  {
+   double bodySize  = MathAbs(c - o);
+   double totalSize = h - l;
+   if(totalSize <= 0) return false;
+   double lowerWick = MathMin(o, c) - l;
+   double upperWick = h - MathMax(o, c);
+
+   // Conditions: lower wick >= 60% of range, body <= 35% of range,
+   //             lower wick >= 2x body, candle tested near the level
+   bool pinShape = (lowerWick >= totalSize * 0.6) &&
+                   (bodySize   <= totalSize * 0.35) &&
+                   (lowerWick  >= 2.0 * bodySize);
+   bool testedLevel = (l <= level + g_PipSize * 2) &&
+                      (l >= level - g_PipSize * 5);
+   return (pinShape && testedLevel && c > o); // bullish close
+  }
+
+//--- Bearish Pin Bar: small body near bottom, long upper wick, wick tests the level
+bool IsBearishPinBar(double o, double h, double l, double c, double level)
+  {
+   double bodySize  = MathAbs(c - o);
+   double totalSize = h - l;
+   if(totalSize <= 0) return false;
+   double upperWick = h - MathMax(o, c);
+   double lowerWick = MathMin(o, c) - l;
+
+   bool pinShape = (upperWick >= totalSize * 0.6) &&
+                   (bodySize   <= totalSize * 0.35) &&
+                   (upperWick  >= 2.0 * bodySize);
+   bool testedLevel = (h >= level - g_PipSize * 2) &&
+                      (h <= level + g_PipSize * 5);
+   return (pinShape && testedLevel && c < o); // bearish close
+  }
+
+//--- Bullish Engulfing: candle 1 (index 2) bearish, candle 2 (index 1) fully engulfs it
+bool IsBullishEngulfing(double o1, double c1, double o2, double c2)
+  {
+   bool prev_bearish = (c1 < o1);
+   bool curr_bullish = (c2 > o2);
+   bool engulfs      = (o2 <= c1) && (c2 >= o1);
+   return (prev_bearish && curr_bullish && engulfs);
+  }
+
+//--- Bearish Engulfing: candle 1 bullish, candle 2 fully engulfs it bearishly
+bool IsBearishEngulfing(double o1, double c1, double o2, double c2)
+  {
+   bool prev_bullish = (c1 > o1);
+   bool curr_bearish = (c2 < o2);
+   bool engulfs      = (o2 >= c1) && (c2 <= o1);
+   return (prev_bullish && curr_bearish && engulfs);
+  }
+
+//--- Helper: extract hour from datetime
+int TimeHour(datetime t)
+  {
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   return dt.hour;
+  }
+
+//+------------------------------------------------------------------+
+//|  END OF EA                                                       |
+//+------------------------------------------------------------------+
